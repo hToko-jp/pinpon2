@@ -1,0 +1,563 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Neon Pong Enhanced</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #050505;
+            overflow: hidden;
+            font-family: 'Courier New', Courier, monospace;
+            touch-action: none; /* スマホでのスクロール防止 */
+            cursor: none; /* ゲーム中はカーソルを隠す */
+        }
+
+        #gameCanvas {
+            display: block;
+        }
+
+        #ui-layer {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            text-align: center;
+            color: white;
+            pointer-events: none;
+            user-select: none;
+            z-index: 10;
+        }
+
+        h1 {
+            font-size: 4rem;
+            margin: 0;
+            letter-spacing: 5px;
+            color: #fff;
+            text-shadow: 
+                0 0 5px #fff,
+                0 0 10px #fff,
+                0 0 20px #0ff,
+                0 0 40px #0ff;
+            animation: pulse 2s infinite;
+        }
+
+        p {
+            font-size: 1.2rem;
+            margin-top: 10px;
+            opacity: 0.8;
+            color: #ccc;
+        }
+
+        @keyframes pulse {
+            0% { text-shadow: 0 0 10px #fff, 0 0 20px #0ff; }
+            50% { text-shadow: 0 0 20px #fff, 0 0 40px #0ff; }
+            100% { text-shadow: 0 0 10px #fff, 0 0 20px #0ff; }
+        }
+
+        #score-board {
+            position: absolute;
+            top: 30px;
+            width: 100%;
+            display: flex;
+            justify-content: center;
+            gap: 150px;
+            pointer-events: none;
+            z-index: 5;
+        }
+
+        .score {
+            font-size: 5rem;
+            font-weight: bold;
+            color: rgba(255, 255, 255, 0.1);
+            position: relative;
+        }
+        
+        /* 勝利時のアクティブなスコアスタイル */
+        .score.active {
+            color: #fff;
+            text-shadow: 0 0 20px currentColor;
+        }
+    </style>
+</head>
+<body>
+
+    <!-- スコア表示 -->
+    <div id="score-board">
+        <div id="player-score" class="score">0</div>
+        <div id="ai-score" class="score">0</div>
+    </div>
+
+    <!-- UIメッセージ -->
+    <div id="ui-layer">
+        <h1 id="main-title">NEON PONG</h1>
+        <p id="sub-message">Click or Tap to Start<br><span style="font-size:0.8em; color:#666;">(Sound On)</span></p>
+    </div>
+
+    <canvas id="gameCanvas"></canvas>
+
+    <script>
+        // --- 設定 ---
+        const WINNING_SCORE = 5; // 何点先取で勝ちか
+        
+        // --- Audio System (Web Audio API) ---
+        // 外部ファイルを使わずに音を生成するクラス
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        
+        const Sound = {
+            playTone: (freq, type, duration, vol = 0.1) => {
+                if (audioCtx.state === 'suspended') audioCtx.resume();
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                osc.type = type;
+                osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+                
+                // 音の減衰（エンベロープ）
+                gain.gain.setValueAtTime(vol, audioCtx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + duration);
+
+                osc.connect(gain);
+                gain.connect(audioCtx.destination);
+                osc.start();
+                osc.stop(audioCtx.currentTime + duration);
+            },
+            hitPaddle: () => Sound.playTone(440, 'square', 0.1, 0.1),
+            hitWall: () => Sound.playTone(220, 'sine', 0.1, 0.1),
+            score: () => Sound.playTone(150, 'triangle', 0.3, 0.2),
+            win: () => {
+                // 勝利ファンファーレ的なアルペジオ
+                [523.25, 659.25, 783.99, 1046.50].forEach((freq, i) => {
+                    setTimeout(() => Sound.playTone(freq, 'square', 0.4, 0.1), i * 100);
+                });
+            }
+        };
+
+        // --- キャンバスの設定 ---
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const playerScoreEl = document.getElementById('player-score');
+        const aiScoreEl = document.getElementById('ai-score');
+        const uiLayer = document.getElementById('ui-layer');
+        const mainTitle = document.getElementById('main-title');
+        const subMessage = document.getElementById('sub-message');
+
+        let width, height;
+        let gameState = 'MENU'; // MENU, PLAYING, GAMEOVER
+        let animationId;
+        let hue = 0;
+        let shake = 0; // 画面揺れの強度
+
+        // --- ゲームオブジェクト ---
+        const paddleWidth = 15;
+        const paddleHeight = 100;
+        
+        const player = {
+            x: 30, y: 0, width: paddleWidth, height: paddleHeight,
+            score: 0, color: '#0ff'
+        };
+
+        const ai = {
+            x: 0, y: 0, width: paddleWidth, height: paddleHeight,
+            score: 0, speed: 6, color: '#f0f',
+            targetY: 0
+        };
+
+        const ball = {
+            x: 0, y: 0, radius: 8,
+            speed: 7, dx: 0, dy: 0,
+            trail: [] // 軌跡用の配列
+        };
+
+        let particles = [];
+
+        class Particle {
+            constructor(x, y, color, speedMulti = 1) {
+                this.x = x;
+                this.y = y;
+                this.color = color;
+                const angle = Math.random() * Math.PI * 2;
+                const speed = (Math.random() * 4 + 1) * speedMulti;
+                this.dx = Math.cos(angle) * speed;
+                this.dy = Math.sin(angle) * speed;
+                this.alpha = 1;
+                this.decay = Math.random() * 0.02 + 0.015;
+                this.size = Math.random() * 3 + 1;
+            }
+
+            update() {
+                this.x += this.dx;
+                this.y += this.dy;
+                this.alpha -= this.decay;
+                this.size *= 0.95; // 徐々に小さく
+            }
+
+            draw(ctx) {
+                ctx.save();
+                ctx.globalAlpha = this.alpha;
+                ctx.fillStyle = this.color;
+                ctx.beginPath();
+                ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.restore();
+            }
+        }
+
+        // --- 初期化とリサイズ ---
+        function resize() {
+            width = window.innerWidth;
+            height = window.innerHeight;
+            canvas.width = width;
+            canvas.height = height;
+
+            player.y = height / 2 - player.height / 2;
+            ai.x = width - 30 - ai.width;
+            ai.y = height / 2 - ai.height / 2;
+            
+            if (gameState === 'MENU') {
+                resetBall(); // 位置合わせのため
+            }
+        }
+
+        window.addEventListener('resize', resize);
+        resize();
+
+        // --- 入力処理 ---
+        function movePaddle(clientY) {
+            if (gameState !== 'PLAYING') return;
+            
+            // マウス位置をターゲットに、少し遅延させてスムーズに動かす
+            let targetY = clientY - player.height / 2;
+            
+            // 画面外制限
+            if (targetY < 0) targetY = 0;
+            if (targetY + player.height > height) targetY = height - player.height;
+            
+            // プレイヤーの動きに少しイージングをかける（高級感）
+            player.y += (targetY - player.y) * 0.2;
+        }
+
+        window.addEventListener('mousemove', (e) => movePaddle(e.clientY));
+        window.addEventListener('touchmove', (e) => {
+            e.preventDefault();
+            movePaddle(e.touches[0].clientY);
+        }, { passive: false });
+
+        // --- ゲーム進行 ---
+        function handleInput() {
+            if (gameState === 'MENU' || gameState === 'GAMEOVER') {
+                startGame();
+            }
+        }
+        
+        window.addEventListener('mousedown', handleInput);
+        window.addEventListener('touchstart', handleInput);
+
+        function startGame() {
+            // AudioContext再開（ブラウザ制限対策）
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+
+            gameState = 'PLAYING';
+            uiLayer.style.display = 'none';
+            document.body.style.cursor = 'none';
+            
+            // スコアリセットが必要ならここで行う
+            if (player.score >= WINNING_SCORE || ai.score >= WINNING_SCORE) {
+                player.score = 0;
+                ai.score = 0;
+                updateScoreDisplay();
+            }
+
+            resetBall();
+        }
+
+        function resetBall() {
+            ball.x = width / 2;
+            ball.y = height / 2;
+            ball.speed = 8; // 初期速度少しアップ
+            ball.trail = [];
+            
+            // ランダム発射
+            const angle = (Math.random() * Math.PI / 3) - (Math.PI / 6);
+            const direction = Math.random() < 0.5 ? 1 : -1;
+            ball.dx = direction * ball.speed * Math.cos(angle);
+            ball.dy = ball.speed * Math.sin(angle);
+        }
+
+        function createExplosion(x, y, color, amount = 15) {
+            for (let i = 0; i < amount; i++) {
+                particles.push(new Particle(x, y, color));
+            }
+        }
+
+        function updateScoreDisplay() {
+            playerScoreEl.innerText = player.score;
+            aiScoreEl.innerText = ai.score;
+            
+            // 色を変える
+            playerScoreEl.style.color = 'rgba(255, 255, 255, 0.1)';
+            aiScoreEl.style.color = 'rgba(255, 255, 255, 0.1)';
+        }
+
+        function checkWin() {
+            if (player.score >= WINNING_SCORE || ai.score >= WINNING_SCORE) {
+                gameState = 'GAMEOVER';
+                document.body.style.cursor = 'default';
+                uiLayer.style.display = 'block';
+                
+                if (player.score >= WINNING_SCORE) {
+                    mainTitle.innerText = "YOU WIN!";
+                    mainTitle.style.color = "#0ff";
+                    Sound.win();
+                } else {
+                    mainTitle.innerText = "YOU LOSE";
+                    mainTitle.style.color = "#f0f";
+                }
+                subMessage.innerText = "Click to Restart";
+            }
+        }
+
+        // --- メインループ ---
+        function update() {
+            if (gameState !== 'PLAYING') return;
+
+            // 色相変化
+            hue = (hue + 0.5) % 360;
+            const neonColor = `hsl(${hue}, 100%, 50%)`;
+
+            // シェイク減衰
+            if (shake > 0) shake *= 0.9;
+            if (shake < 0.5) shake = 0;
+
+            // ボールの履歴（トレイル用）
+            ball.trail.push({x: ball.x, y: ball.y});
+            if (ball.trail.length > 20) ball.trail.shift(); // 軌跡の長さ
+
+            ball.x += ball.dx;
+            ball.y += ball.dy;
+
+            // 天井・床
+            if (ball.y - ball.radius < 0) {
+                ball.y = ball.radius;
+                ball.dy = -ball.dy;
+                Sound.hitWall();
+                createExplosion(ball.x, ball.y, '#fff', 5);
+            }
+            if (ball.y + ball.radius > height) {
+                ball.y = height - ball.radius;
+                ball.dy = -ball.dy;
+                Sound.hitWall();
+                createExplosion(ball.x, ball.y, '#fff', 5);
+            }
+
+            // --- 衝突判定 ---
+            
+            // プレイヤー
+            if (ball.dx < 0 && // 左に向かっている時のみ判定（めり込みバグ防止）
+                ball.x - ball.radius < player.x + player.width &&
+                ball.x + ball.radius > player.x &&
+                ball.y > player.y &&
+                ball.y < player.y + player.height) {
+                
+                ball.x = player.x + player.width + ball.radius;
+                ball.speed = Math.min(ball.speed + 0.5, 20); // 速度上限
+                
+                // 打ち返し角度
+                let collidePoint = ball.y - (player.y + player.height / 2);
+                collidePoint = collidePoint / (player.height / 2);
+                let angleRad = (Math.PI / 4) * collidePoint;
+                
+                ball.dx = ball.speed * Math.cos(angleRad);
+                ball.dy = ball.speed * Math.sin(angleRad);
+                
+                Sound.hitPaddle();
+                createExplosion(ball.x, ball.y, '#0ff', 20);
+                shake = 5; // インパクト演出
+            }
+
+            // AI
+            if (ball.dx > 0 && // 右に向かっている時のみ
+                ball.x + ball.radius > ai.x &&
+                ball.x - ball.radius < ai.x + ai.width &&
+                ball.y > ai.y &&
+                ball.y < ai.y + ai.height) {
+                
+                ball.x = ai.x - ball.radius;
+                ball.speed = Math.min(ball.speed + 0.5, 20);
+
+                let collidePoint = ball.y - (ai.y + ai.height / 2);
+                collidePoint = collidePoint / (ai.height / 2);
+                let angleRad = (Math.PI / 4) * collidePoint;
+
+                ball.dx = -ball.speed * Math.cos(angleRad);
+                ball.dy = ball.speed * Math.sin(angleRad);
+
+                Sound.hitPaddle();
+                createExplosion(ball.x, ball.y, '#f0f', 20);
+                shake = 5;
+            }
+
+            // --- 得点 ---
+            if (ball.x < 0) {
+                ai.score++;
+                Sound.score();
+                updateScoreDisplay();
+                checkWin();
+                if(gameState === 'PLAYING') resetBall();
+                shake = 10;
+            }
+            if (ball.x > width) {
+                player.score++;
+                Sound.score();
+                updateScoreDisplay();
+                checkWin();
+                if(gameState === 'PLAYING') resetBall();
+                shake = 10;
+            }
+
+            // --- AI Logic (強化版) ---
+            let aiTarget = ai.y;
+            if (ball.dx > 0) {
+                aiTarget = ball.y - ai.height / 2;
+                
+                // ミスを減らす (確率を 0.02 -> 0.005 に低減)
+                // ほとんどミスをしなくなりますが、極端に速いボールには稀に反応が遅れます
+                if (Math.random() < 0.005 * (ball.speed / 10)) {
+                    aiTarget += (Math.random() - 0.5) * 100;
+                }
+            } else {
+                // ボールが来ていない時は中央に戻ろうとする
+                aiTarget = height / 2 - ai.height / 2;
+            }
+            
+            // スムーズな移動の反応速度を向上 (0.08 -> 0.14)
+            // これにより、速いボールにも追いつきやすくなります
+            ai.y += (aiTarget - ai.y) * 0.14;
+            
+            if (ai.y < 0) ai.y = 0;
+            if (ai.y + ai.height > height) ai.y = height - ai.height;
+
+            // パーティクル
+            particles.forEach((p, index) => {
+                p.update();
+                if (p.alpha <= 0) particles.splice(index, 1);
+            });
+        }
+
+        function drawBackground() {
+            // 背景グリッド描画
+            ctx.strokeStyle = 'rgba(0, 255, 255, 0.05)';
+            ctx.lineWidth = 1;
+            const gridSize = 50;
+            
+            // 縦線
+            /*
+            for (let x = 0; x < width; x += gridSize) {
+                ctx.beginPath();
+                ctx.moveTo(x, 0);
+                ctx.lineTo(x, height);
+                ctx.stroke();
+            }
+            */
+            // 横線（パースペクティブ風にするため、下に行くほど明るくしても面白いが、シンプルに）
+            for (let y = 0; y < height; y += gridSize) {
+                ctx.beginPath();
+                ctx.moveTo(0, y);
+                ctx.lineTo(width, y);
+                ctx.stroke();
+            }
+        }
+
+        function draw() {
+            // シェイク適用
+            ctx.save();
+            if (shake > 0) {
+                const dx = (Math.random() - 0.5) * shake;
+                const dy = (Math.random() - 0.5) * shake;
+                ctx.translate(dx, dy);
+            }
+
+            // 残像効果のためのクリア
+            ctx.fillStyle = 'rgba(5, 5, 5, 0.3)';
+            ctx.fillRect(-10, -10, width + 20, height + 20); // シェイク分余裕を見てクリア
+
+            drawBackground();
+
+            const neonColor = `hsl(${hue}, 100%, 50%)`;
+
+            // 中央線
+            ctx.strokeStyle = '#222';
+            ctx.lineWidth = 4;
+            ctx.setLineDash([10, 15]);
+            ctx.beginPath();
+            ctx.moveTo(width / 2, 0);
+            ctx.lineTo(width / 2, height);
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            // プレイヤー
+            ctx.fillStyle = '#0ff';
+            ctx.shadowBlur = 15;
+            ctx.shadowColor = '#0ff';
+            ctx.fillRect(player.x, player.y, player.width, player.height);
+            // 芯を描く（より明るく）
+            ctx.fillStyle = '#eeffff';
+            ctx.shadowBlur = 0;
+            ctx.fillRect(player.x + 4, player.y + 4, player.width - 8, player.height - 8);
+
+            // AI
+            ctx.fillStyle = '#f0f';
+            ctx.shadowBlur = 15;
+            ctx.shadowColor = '#f0f';
+            ctx.fillRect(ai.x, ai.y, ai.width, ai.height);
+            ctx.fillStyle = '#ffeeff';
+            ctx.shadowBlur = 0;
+            ctx.fillRect(ai.x + 4, ai.y + 4, ai.width - 8, ai.height - 8);
+
+            // ボールのトレイル（軌跡）描画
+            if (ball.trail.length > 1) {
+                ctx.beginPath();
+                ctx.moveTo(ball.trail[0].x, ball.trail[0].y);
+                for (let i = 1; i < ball.trail.length; i++) {
+                    ctx.lineTo(ball.trail[i].x, ball.trail[i].y);
+                }
+                ctx.lineTo(ball.x, ball.y); // 現在位置まで繋ぐ
+                
+                ctx.lineCap = 'round';
+                ctx.lineWidth = ball.radius; // ボールと同じ太さ
+                ctx.strokeStyle = neonColor; // 色相環の色
+                ctx.shadowBlur = 10;
+                ctx.shadowColor = neonColor;
+                ctx.stroke();
+            }
+
+            // ボール本体
+            ctx.beginPath();
+            ctx.arc(ball.x, ball.y, ball.radius, 0, Math.PI * 2);
+            ctx.fillStyle = '#fff'; // 中心は白く発光
+            ctx.shadowBlur = 20;
+            ctx.shadowColor = neonColor;
+            ctx.fill();
+            ctx.closePath();
+
+            // パーティクル
+            particles.forEach(p => p.draw(ctx));
+
+            // グロー効果のリセット
+            ctx.shadowBlur = 0;
+            ctx.restore(); // シェイクのリセット
+
+            animationId = requestAnimationFrame(draw); // updateと分離せず、常に描画ループを回す
+            
+            // updateはPLAYING時のみ呼ぶ形にするか、ここで呼ぶか
+            // 今回はループ構造を変えず、update内で状態チェック済み
+            if(gameState === 'PLAYING') update();
+        }
+
+        // 初期起動
+        draw();
+
+    </script>
+</body>
+</html>
